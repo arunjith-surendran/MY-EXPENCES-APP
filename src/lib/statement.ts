@@ -202,25 +202,53 @@ export function findDate(
   return best;
 }
 
+// Banks write a negative amount as "-142.50", "142.50-" or "(142.50)", and a positive
+// one sometimes as "+142.50".
 const MONEY =
-  /(?<![\d.,])(-?\d{1,3}(?:,\d{3})*(?:\.\d{2})|-?\d+\.\d{2})(?![\d])(\s?(?:CR|DR|Cr|Dr)\b)?/g;
+  /(?<![\d.,])(\(?)([-+]?)(\d{1,3}(?:,\d{3})*(?:\.\d{2})|\d+\.\d{2})(?![\d])(\)?)(-(?![\d]))?(\s?(?:CR|DR|Cr|Dr)\b)?/g;
 
-type Money = { value: number; marker: 'CR' | 'DR' | null };
+type Money = { value: number; marker: 'CR' | 'DR' | null; plus?: boolean };
 
 function moneyIn(s: string): Money[] {
   const out: Money[] = [];
   for (const m of s.matchAll(MONEY)) {
-    const value = Number(m[1].replace(/,/g, ''));
+    let value = Number(m[3].replace(/,/g, ''));
     if (!Number.isFinite(value)) continue;
-    const marker = m[2] ? (m[2].trim().toUpperCase() as 'CR' | 'DR') : null;
-    out.push({ value, marker });
+    if (m[2] === '-' || m[5] || (m[1] && m[4])) value = -value;
+    const marker = m[6] ? (m[6].trim().toUpperCase() as 'CR' | 'DR') : null;
+    out.push({ value, marker, plus: m[2] === '+' });
   }
   return out;
 }
 
+/** A balance as a signed number: "1,000.00 Dr" is overdrawn (or owed, on a card). */
+function signedBalance(m: Money): number {
+  return m.marker === 'DR' ? -Math.abs(m.value) : m.value;
+}
+
+/**
+ * Which of a statement's money columns comes first, from its heading row
+ * ("Date Narration Withdrawal Deposit Balance"): 'debit', 'credit', or null if unknown.
+ */
+function firstMoneyColumn(text: string): 'debit' | 'credit' | null {
+  for (const line of text.split(/\r?\n/).slice(0, 400)) {
+    const l = line.toLowerCase();
+    const d = l.search(
+      /\b(debit|withdrawals?|money out|paid out|dr)\b|مدين|سحب/,
+    );
+    const c = l.search(/\b(credit|deposits?|money in|paid in|cr)\b|دائن|إيداع/);
+    if (d >= 0 && c >= 0 && /\b(date|balance)\b|التاريخ|الرصيد/.test(l)) {
+      // Arabic headings read right to left.
+      const rtl = /[\u0600-\u06FF]/.test(line) && !/[a-z]{3}/.test(l);
+      return d < c !== rtl ? 'debit' : 'credit';
+    }
+  }
+  return null;
+}
+
 // Arabic words have no \b word boundaries in JS regexes, so they're matched as plain text.
 const CREDIT_WORDS =
-  /\b(salary|payroll|wps|credited|refund|reversal|cash ?back|deposit|inward|transfer from|received|interest paid)\b|راتب|رواتب|إيداع|ايداع|تحويل وارد|حوالة واردة|استرداد|مسترد|فائدة مدفوعة/i;
+  /\b(salary|payroll|wps|credited|credit interest|refund|refunded|reversal|reversed|chargeback|cash ?back|deposit|cash dep|cdm|inward|incoming|transfer from|transfer in|trf from|by transfer|by clearing|by cash|received|recd|payment received|payment - thank you|thank you|interest paid|interest credit|dividend|neft cr|imps cr|upi cr|rtgs cr|ach cr|direct credit)\b|راتب|رواتب|إيداع|ايداع|تحويل وارد|حوالة واردة|استرداد|مسترد|فائدة مدفوعة/i;
 const SKIP_ROWS =
   /\b(opening|closing|available|ledger)\s+balance\b|brought ?forward|carried ?forward|balance b\/f|balance c\/f|^total\b|statement (period|date)|الرصيد الافتتاحي|رصيد افتتاحي|الرصيد الختامي|رصيد ختامي|الرصيد المتاح|رصيد مرحل|الرصيد المرحل|^المجموع|^الإجمالي/i;
 /** "Opening balance" in English or Arabic: its amount is where running balances start. */
@@ -324,20 +352,22 @@ function textRows(text: string): { rows: Row[]; opening: number | null } {
   return { rows, opening };
 }
 
-function fromTextRows(rows: Row[], opening: number | null): StatementTxn[] {
-  // Process in date order; many statements list newest first.
-  if (
-    rows.length > 1 &&
-    rows[0].date.getTime() > rows[rows.length - 1].date.getTime()
-  ) {
-    rows = [...rows].reverse();
-  }
+/**
+ * Reads rows in the given order. `matched` counts the rows whose amount is exactly the
+ * change in running balance: the higher it is, the more sure the order is right.
+ */
+function readRows(
+  rows: Row[],
+  opening: number | null,
+  firstColumn: 'debit' | 'credit' | null,
+): { txns: StatementTxn[]; matched: number } {
   const out: StatementTxn[] = [];
+  let matched = 0;
   let prevBalance = opening;
   for (const row of rows) {
     if (SKIP_ROWS.test(row.text)) {
       const nums = moneyIn(row.text);
-      if (nums.length) prevBalance = nums[nums.length - 1].value;
+      if (nums.length) prevBalance = signedBalance(nums[nums.length - 1]);
       continue;
     }
     const nums = moneyIn(row.text);
@@ -346,9 +376,9 @@ function fromTextRows(rows: Row[], opening: number | null): StatementTxn[] {
     let amount: Money;
     let kind: 'debit' | 'credit' | null = null;
     if (nums.length >= 2) {
-      const balance = nums[nums.length - 1].value;
+      const balance = signedBalance(nums[nums.length - 1]);
       const candidates = nums.slice(0, -1);
-      amount = candidates[0];
+      amount = candidates.find(c => c.value !== 0) ?? candidates[0];
       if (prevBalance != null) {
         const delta = Math.round((balance - prevBalance) * 100) / 100;
         const match = candidates.find(
@@ -357,6 +387,16 @@ function fromTextRows(rows: Row[], opening: number | null): StatementTxn[] {
         if (match && delta !== 0) {
           amount = match;
           kind = delta > 0 ? 'credit' : 'debit';
+          matched++;
+        }
+      }
+      // Debit and credit columns with the empty one printed as 0.00: its place says which.
+      if (!kind && firstColumn && candidates.length >= 2) {
+        const [a, b] = candidates.slice(-2);
+        if ((a.value === 0) !== (b.value === 0)) {
+          amount = a.value !== 0 ? a : b;
+          const first = a.value !== 0;
+          kind = first === (firstColumn === 'debit') ? 'debit' : 'credit';
         }
       }
       prevBalance = balance;
@@ -366,6 +406,7 @@ function fromTextRows(rows: Row[], opening: number | null): StatementTxn[] {
     if (!kind) {
       if (amount.marker) kind = amount.marker === 'CR' ? 'credit' : 'debit';
       else if (amount.value < 0) kind = 'debit';
+      else if (amount.plus) kind = 'credit';
       else kind = CREDIT_WORDS.test(row.text) ? 'credit' : 'debit';
     }
     const value = Math.abs(amount.value);
@@ -378,7 +419,25 @@ function fromTextRows(rows: Row[], opening: number | null): StatementTxn[] {
       kind,
     });
   }
-  return out;
+  return { txns: out, matched };
+}
+
+function fromTextRows(
+  rows: Row[],
+  opening: number | null,
+  firstColumn: 'debit' | 'credit' | null,
+): StatementTxn[] {
+  // Many statements list newest first. Read both ways and keep the order the running
+  // balance agrees with; on a tie, go by the dates.
+  const asIs = readRows(rows, opening, firstColumn);
+  if (rows.length < 2) return asIs.txns;
+  const reversed = readRows([...rows].reverse(), opening, firstColumn);
+  if (reversed.matched !== asIs.matched) {
+    return reversed.matched > asIs.matched ? reversed.txns : asIs.txns;
+  }
+  return rows[0].date.getTime() > rows[rows.length - 1].date.getTime()
+    ? reversed.txns
+    : asIs.txns;
 }
 
 function splitCsvLine(line: string): string[] {
@@ -436,9 +495,14 @@ function fromCsv(text: string): StatementTxn[] | null {
   const descCol = col(
     /desc|narration|details|particulars|merchant|remarks|reference/,
   );
-  const debitCol = col(/debit|withdraw|money out|paid out/);
-  const creditCol = col(/credit|deposit|money in|paid in/, /card/);
+  // "Debit/Credit" is a type column, not an amount column.
+  const debitCol = col(/debit|withdraw|money out|paid out/, /credit/);
+  const creditCol = col(/credit|deposit|money in|paid in/, /card|debit/);
   const amountCol = col(/amount/, /debit|credit|balance/);
+  // A column saying which way each amount went: "Cr/Dr", "Type", "Transaction type".
+  const typeCol = col(
+    /^(cr\/dr|dr\/cr|cr|dr|type|transaction type|txn type|debit\/credit|credit\/debit|indicator)$/,
+  );
   if (dateCol < 0 || (debitCol < 0 && amountCol < 0)) return null;
 
   const out: StatementTxn[] = [];
@@ -465,7 +529,11 @@ function fromCsv(text: string): StatementTxn[] | null {
       const a = num(cells[amountCol]);
       if (!a) continue;
       amount = Math.abs(a);
-      kind = a < 0 ? 'debit' : CREDIT_WORDS.test(desc) ? 'credit' : 'debit';
+      const type = typeCol >= 0 ? (cells[typeCol] ?? '').trim() : '';
+      if (/^(cr|credit|c|deposit|in)$/i.test(type)) kind = 'credit';
+      else if (/^(dr|debit|d|withdrawal|out)$/i.test(type)) kind = 'debit';
+      else
+        kind = a < 0 ? 'debit' : CREDIT_WORDS.test(desc) ? 'credit' : 'debit';
     }
     out.push({
       date: found.date.getTime(),
@@ -574,5 +642,5 @@ export function parseStatement(raw: string): StatementTxn[] {
   const csv = fromCsv(text);
   if (csv && csv.length) return csv;
   const { rows, opening } = textRows(text);
-  return fromTextRows(rows, opening);
+  return fromTextRows(rows, opening, firstMoneyColumn(text));
 }

@@ -226,3 +226,91 @@ describe('OCR text from statements drawn as shapes (Emirates NBD style)', () => 
     expect(new Date(txns[1].date).getMonth()).toBe(10); // "01/1/" was November
   });
 });
+
+describe('other banks', () => {
+  const kinds = (text: string) =>
+    parseStatement(text).map(t => [day(t), t.amount, t.kind]);
+
+  it('finds a newest-first order from the balance when all rows share a date', () => {
+    expect(
+      kinds(`
+        05/10/2026 TRANSFER JOHN SMITH 500.00 1,450.00
+        05/10/2026 LULU HYPERMARKET 50.00 950.00
+        05/10/2026 CAREEM RIDE 30.00 1,000.00
+        Opening balance 1,030.00
+      `),
+    ).toEqual([
+      [5, 30, 'debit'],
+      [5, 50, 'debit'],
+      [5, 500, 'credit'],
+    ]);
+  });
+
+  it('reads overdrawn and card balances marked Dr', () => {
+    expect(
+      kinds(`
+        Opening balance 1,000.00 Dr
+        01/10/2026 AMAZON.AE 200.00 1,200.00 Dr
+        02/10/2026 PAYMENT THANKS 1,000.00 200.00 Dr
+        03/10/2026 NETFLIX 39.00 239.00 Dr
+      `),
+    ).toEqual([
+      [1, 200, 'debit'],
+      [2, 1000, 'credit'],
+      [3, 39, 'debit'],
+    ]);
+  });
+
+  it('reads amounts written as 142.50-, (142.50) and +142.50', () => {
+    expect(
+      kinds(`
+        01/10/2026 SPINNEYS 142.50-
+        02/10/2026 ADNOC (60.00)
+        03/10/2026 JANE DOE +250.00
+      `),
+    ).toEqual([
+      [1, 142.5, 'debit'],
+      [2, 60, 'debit'],
+      [3, 250, 'credit'],
+    ]);
+  });
+
+  it('uses the column order when the empty debit or credit is printed as 0.00', () => {
+    expect(
+      kinds(`
+        Date Narration Withdrawal Deposit Balance
+        01/10/2026 UPI-SWIGGY 250.00 0.00 9,750.00
+        02/10/2026 NEFT-JOHN 0.00 5,000.00 14,750.00
+        03/10/2026 BRANCH TXN 0.00 2,000.00 9,999.99
+      `),
+    ).toEqual([
+      [1, 250, 'debit'],
+      [2, 5000, 'credit'],
+      [3, 2000, 'credit'],
+    ]);
+  });
+
+  it('reads a CSV with a Cr/Dr column', () => {
+    const csv = [
+      'Date,Description,Amount,Cr/Dr',
+      '01/10/2026,SWIGGY,250.00,DR',
+      '02/10/2026,JOHN SMITH,5000.00,CR',
+    ].join('\n');
+    expect(kinds(csv)).toEqual([
+      [1, 250, 'debit'],
+      [2, 5000, 'credit'],
+    ]);
+  });
+
+  it('reads a CSV with a Debit/Credit type column', () => {
+    const csv = [
+      'Transaction Date,Details,Amount,Debit/Credit',
+      '01/10/2026,UBER,25.00,Debit',
+      '02/10/2026,REFUND UBER,25.00,Credit',
+    ].join('\n');
+    expect(kinds(csv)).toEqual([
+      [1, 25, 'debit'],
+      [2, 25, 'credit'],
+    ]);
+  });
+});

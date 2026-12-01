@@ -111,8 +111,6 @@ export default function ImportScreen({ navigation, route }: Props) {
   const [rows, setRows] = useState<Row[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [useSalary, setUseSalary] = useState(true);
-  // Payments in (not salary) are saved as money in.
-  const [useIncome, setUseIncome] = useState(true);
   // The text read from a statement that couldn't be parsed, shown to help diagnose it.
   const [readText, setReadText] = useState<string | null>(null);
   // Merchants the user has categorised before keep that category.
@@ -236,12 +234,14 @@ export default function ImportScreen({ navigation, route }: Props) {
           withFlags
             .filter(
               r =>
-                r.kind === 'debit' &&
-                !r.duplicate &&
                 inMonth(r) &&
-                isSpending(
-                  resolveCategory(r.merchant, r.description, r.amount),
-                ),
+                // Payments in (not salary) are saved as money in.
+                ((r.kind === 'credit' && !isSalary(r)) ||
+                  (r.kind === 'debit' &&
+                    !r.duplicate &&
+                    isSpending(
+                      resolveCategory(r.merchant, r.description, r.amount),
+                    ))),
             )
             .map(r => r.key),
         ),
@@ -291,9 +291,8 @@ export default function ImportScreen({ navigation, route }: Props) {
     const others = rows.filter(
       r =>
         !inMonth(r) &&
-        r.kind === 'debit' &&
-        !r.duplicate &&
-        isSpending(categoryOf(r)),
+        ((r.kind === 'credit' && !isSalary(r)) ||
+          (r.kind === 'debit' && !r.duplicate && isSpending(categoryOf(r)))),
     );
     setSelected(prev => {
       const s = new Set(prev);
@@ -305,13 +304,20 @@ export default function ImportScreen({ navigation, route }: Props) {
     });
   };
 
+  const credits = useMemo(
+    () => visible.filter(r => r.kind === 'credit'),
+    [visible],
+  );
+
   const sections = useMemo(() => {
     const byMonth = new Map<string, Row[]>();
     for (const r of debits) {
       const key = monthKey(new Date(r.date));
       byMonth.set(key, [...(byMonth.get(key) ?? []), r]);
     }
-    return [...byMonth.entries()]
+    const out: { month: string | null; data: Row[]; total: number }[] = [
+      ...byMonth.entries(),
+    ]
       .sort((a, b) => (a[0] < b[0] ? 1 : -1))
       .map(([month, data]) => ({
         month,
@@ -320,10 +326,22 @@ export default function ImportScreen({ navigation, route }: Props) {
           .filter(r => selected.has(r.key))
           .reduce((s, r) => s + r.amount, 0),
       }));
-  }, [debits, selected]);
+    // Payments in get their own section (month null), so they never read as spending.
+    if (credits.length) {
+      out.push({
+        month: null,
+        data: [...credits].sort((a, b) => b.date - a.date),
+        total: credits
+          .filter(r => (isSalary(r) ? useSalary : selected.has(r.key)))
+          .reduce((s, r) => s + r.amount, 0),
+      });
+    }
+    return out;
+  }, [debits, credits, selected, useSalary]);
 
   const chosen = debits.filter(r => selected.has(r.key));
   const chosenTotal = chosen.reduce((s, r) => s + r.amount, 0);
+  const chosenCredits = otherCredits.filter(r => selected.has(r.key));
 
   const toggle = (key: string) =>
     setSelected(prev => {
@@ -356,9 +374,9 @@ export default function ImportScreen({ navigation, route }: Props) {
         }
       }
       let incomeAdded = 0;
-      if (useIncome && otherCredits.length) {
+      if (chosenCredits.length) {
         incomeAdded = await addIncome(
-          otherCredits.map(r => ({
+          chosenCredits.map(r => ({
             amount: r.amount,
             source: r.merchant,
             kind: incomeKind(r.description),
@@ -505,14 +523,14 @@ export default function ImportScreen({ navigation, route }: Props) {
             </Text>
             <View style={styles.summary}>
               <Summary
-                label="Payments"
+                label="Money out"
                 value={String(debits.length)}
                 color={t.accent}
               />
               <Summary
-                label="Months"
-                value={String(sections.length)}
-                color={t.secondary}
+                label="Money in"
+                value={String(credits.length)}
+                color={t.success}
               />
               <Summary
                 label="Duplicates"
@@ -583,33 +601,6 @@ export default function ImportScreen({ navigation, route }: Props) {
                 </View>
               </Pressable>
             )}
-            {otherCredits.length > 0 && (
-              <Pressable
-                onPress={() => setUseIncome(v => !v)}
-                style={[
-                  styles.salary,
-                  {
-                    backgroundColor: t.card,
-                    borderColor: useIncome ? t.success : t.border,
-                  },
-                ]}
-              >
-                <Check on={useIncome} color={t.success} />
-                <View style={styles.flex}>
-                  <Text style={[styles.bold, { color: t.text }]}>
-                    Save {otherCredits.length} payment
-                    {otherCredits.length === 1 ? '' : 's'} in as money in
-                  </Text>
-                  <Text style={[styles.meta, { color: t.muted }]}>
-                    {formatMoney(
-                      otherCredits.reduce((s, r) => s + r.amount, 0),
-                    )}{' '}
-                    from transfers and refunds. Shown as money in for the month,
-                    never as spending.
-                  </Text>
-                </View>
-              </Pressable>
-            )}
             {notSpendingCount > 0 && (
               <Text
                 style={[styles.meta, styles.creditsNote, { color: t.muted }]}
@@ -624,14 +615,60 @@ export default function ImportScreen({ navigation, route }: Props) {
         renderSectionHeader={({ section }) => (
           <View style={styles.monthHeader}>
             <Text style={[styles.monthTitle, { color: t.text }]}>
-              {monthLabel(section.month)}
+              {section.month ? monthLabel(section.month) : 'Money in'}
             </Text>
-            <Text style={[styles.monthTotal, { color: t.accent }]}>
+            <Text
+              style={[
+                styles.monthTotal,
+                { color: section.month ? t.accent : t.success },
+              ]}
+            >
+              {section.month ? '' : '+'}
               {formatMoney(section.total)}
             </Text>
           </View>
         )}
         renderItem={({ item: r }) => {
+          if (r.kind === 'credit') {
+            const salary = isSalary(r);
+            const on = salary ? useSalary : selected.has(r.key);
+            return (
+              <Pressable
+                onPress={() => (salary ? setUseSalary(v => !v) : toggle(r.key))}
+                style={[
+                  styles.row,
+                  {
+                    backgroundColor: t.card,
+                    borderColor: t.border,
+                    opacity: on ? 1 : 0.55,
+                  },
+                ]}
+              >
+                <Check on={on} color={t.success} />
+                <View style={styles.flex}>
+                  <Text
+                    style={[styles.bold, { color: t.text }]}
+                    numberOfLines={1}
+                  >
+                    {r.merchant}
+                  </Text>
+                  <Text
+                    style={[styles.meta, { color: t.muted }]}
+                    numberOfLines={1}
+                  >
+                    {new Date(r.date).toLocaleDateString('en-AE', {
+                      day: 'numeric',
+                      month: 'short',
+                    })}
+                    {salary ? ' · salary' : ' · money in, not spending'}
+                  </Text>
+                </View>
+                <Text style={[styles.amount, { color: t.success }]}>
+                  +{formatMoney(r.amount)}
+                </Text>
+              </Pressable>
+            );
+          }
           const on = selected.has(r.key);
           const category = categoryOf(r);
           const c = categoryStyle(category, t);
@@ -690,16 +727,25 @@ export default function ImportScreen({ navigation, route }: Props) {
       >
         <Pressable
           onPress={doImport}
-          disabled={chosen.length === 0 && !(useSalary && salaries.length)}
+          disabled={
+            chosen.length === 0 &&
+            chosenCredits.length === 0 &&
+            !(useSalary && salaries.length)
+          }
           style={[
             styles.button,
             { backgroundColor: t.accent },
             glow(t.accent),
-            chosen.length === 0 && styles.dim,
+            chosen.length === 0 && chosenCredits.length === 0 && styles.dim,
           ]}
         >
           <Text style={[styles.buttonText, { color: t.onAccent }]}>
             Import {chosen.length} expense(s) · {formatMoney(chosenTotal)}
+            {chosenCredits.length
+              ? `\n+ ${chosenCredits.length} money in · ${formatMoney(
+                  chosenCredits.reduce((s, r) => s + r.amount, 0),
+                )}`
+              : ''}
           </Text>
         </Pressable>
       </View>
