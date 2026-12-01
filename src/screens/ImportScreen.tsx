@@ -19,7 +19,7 @@ import {
 import type { RootStackParamList } from '../../App';
 import {
   getSalaryInfo,
-  listSimilarExpenses,
+  listExpensesToMatch,
   insertExpenses,
   salaryFor,
   setSalary,
@@ -31,8 +31,12 @@ import {
   rememberCategory,
   useCategories,
 } from '../lib/categories';
-import { addIncome, incomeKind } from '../lib/income';
-import { sameShop } from '../lib/merchants';
+import { addIncome, incomeKind, listIncome } from '../lib/income';
+import {
+  findDuplicateCredits,
+  findDuplicateDebits,
+  matchWindow,
+} from '../lib/duplicates';
 import { formatMoney, guessCategory, isSpending } from '../lib/parse';
 import {
   isSalary,
@@ -111,6 +115,7 @@ export default function ImportScreen({ navigation, route }: Props) {
   const [rows, setRows] = useState<Row[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [useSalary, setUseSalary] = useState(true);
+  const [showDuplicates, setShowDuplicates] = useState(false);
   // The text read from a statement that couldn't be parsed, shown to help diagnose it.
   const [readText, setReadText] = useState<string | null>(null);
   // Merchants the user has categorised before keep that category.
@@ -217,16 +222,19 @@ export default function ImportScreen({ navigation, route }: Props) {
         return;
       }
       setBusy('Checking for duplicates…');
-      const withFlags: Row[] = [];
-      for (const [i, txn] of txns.entries()) {
-        // Already logged: same amount within two days, at the same shop (by name).
-        const duplicate =
-          txn.kind === 'debit' &&
-          (await listSimilarExpenses(txn.amount, txn.date)).some(e =>
-            sameShop(e.merchant, txn.merchant),
-          );
-        withFlags.push({ ...txn, key: String(i), duplicate });
-      }
+      // Already in the app: tapped with Apple Pay, typed in, or from an earlier import.
+      const { start, end } = matchWindow(txns);
+      const [logged, saved] = await Promise.all([
+        listExpensesToMatch(start, end),
+        listIncome(start, end),
+      ]);
+      const dupeDebits = findDuplicateDebits(txns, logged);
+      const dupeCredits = findDuplicateCredits(txns, saved);
+      const withFlags: Row[] = txns.map((txn, i) => ({
+        ...txn,
+        key: String(i),
+        duplicate: dupeDebits.has(i) || dupeCredits.has(i),
+      }));
       setRows(withFlags);
       // Transfers and cash withdrawals start unticked: they move money, they aren't spending.
       setSelected(
@@ -235,10 +243,10 @@ export default function ImportScreen({ navigation, route }: Props) {
             .filter(
               r =>
                 inMonth(r) &&
+                !r.duplicate &&
                 // Payments in (not salary) are saved as money in.
                 ((r.kind === 'credit' && !isSalary(r)) ||
                   (r.kind === 'debit' &&
-                    !r.duplicate &&
                     isSpending(
                       resolveCategory(r.merchant, r.description, r.amount),
                     ))),
@@ -265,13 +273,19 @@ export default function ImportScreen({ navigation, route }: Props) {
     }
   };
 
-  const visible = useMemo(
+  const inRange = useMemo(
     () => (showAll ? rows : rows.filter(inMonth)),
     // inMonth only depends on `month`, which is fixed for this screen.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [rows, showAll],
   );
-  const hiddenCount = rows.length - visible.length;
+  const hiddenCount = rows.length - inRange.length;
+  // Rows already in the app are hidden (and never counted) unless asked for.
+  const duplicateCount = inRange.filter(r => r.duplicate).length;
+  const visible = useMemo(
+    () => (showDuplicates ? inRange : inRange.filter(r => !r.duplicate)),
+    [inRange, showDuplicates],
+  );
   const debits = useMemo(
     () => visible.filter(r => r.kind === 'debit'),
     [visible],
@@ -291,8 +305,9 @@ export default function ImportScreen({ navigation, route }: Props) {
     const others = rows.filter(
       r =>
         !inMonth(r) &&
+        !r.duplicate &&
         ((r.kind === 'credit' && !isSalary(r)) ||
-          (r.kind === 'debit' && !r.duplicate && isSpending(categoryOf(r)))),
+          (r.kind === 'debit' && isSpending(categoryOf(r)))),
     );
     setSelected(prev => {
       const s = new Set(prev);
@@ -533,8 +548,8 @@ export default function ImportScreen({ navigation, route }: Props) {
                 color={t.success}
               />
               <Summary
-                label="Duplicates"
-                value={String(debits.filter(r => r.duplicate).length)}
+                label="Already in app"
+                value={String(duplicateCount)}
                 color={t.warning}
               />
             </View>
@@ -601,6 +616,29 @@ export default function ImportScreen({ navigation, route }: Props) {
                 </View>
               </Pressable>
             )}
+            {duplicateCount > 0 && (
+              <Pressable
+                onPress={() => setShowDuplicates(v => !v)}
+                style={[
+                  styles.salary,
+                  {
+                    backgroundColor: t.card,
+                    borderColor: showDuplicates ? t.warning : t.border,
+                  },
+                ]}
+              >
+                <Check on={showDuplicates} color={t.warning} />
+                <View style={styles.flex}>
+                  <Text style={[styles.bold, { color: t.text }]}>
+                    Show {duplicateCount} already in the app
+                  </Text>
+                  <Text style={[styles.meta, { color: t.muted }]}>
+                    Paid with a tap, added by hand or imported before. Hidden
+                    and not counted, so nothing is added twice.
+                  </Text>
+                </View>
+              </Pressable>
+            )}
             {notSpendingCount > 0 && (
               <Text
                 style={[styles.meta, styles.creditsNote, { color: t.muted }]}
@@ -661,6 +699,7 @@ export default function ImportScreen({ navigation, route }: Props) {
                       month: 'short',
                     })}
                     {salary ? ' · salary' : ' · money in, not spending'}
+                    {r.duplicate ? ' · already saved' : ''}
                   </Text>
                 </View>
                 <Text style={[styles.amount, { color: t.success }]}>

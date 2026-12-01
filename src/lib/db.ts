@@ -555,6 +555,24 @@ export async function listSimilarExpenses(
   return rows as unknown as Pick<Expense, 'merchant' | 'source'>[];
 }
 
+/** Expenses in a date range, for finding statement rows that are already logged. */
+export async function listExpensesToMatch(
+  start: number,
+  end: number,
+): Promise<
+  Pick<Expense, 'id' | 'amount' | 'merchant' | 'source' | 'created_at'>[]
+> {
+  const { rows } = await getDb().execute(
+    `SELECT id, amount, merchant, source, created_at FROM expenses
+     WHERE created_at BETWEEN ? AND ?`,
+    [start, end],
+  );
+  return rows as unknown as Pick<
+    Expense,
+    'id' | 'amount' | 'merchant' | 'source' | 'created_at'
+  >[];
+}
+
 /** Inserts many expenses in one transaction. Returns how many were added. */
 export async function insertExpenses(items: NewExpense[]): Promise<number> {
   const d = getDb();
